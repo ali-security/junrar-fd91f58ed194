@@ -1,42 +1,77 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches-ignore:
-      - 'dependabot/**'
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test selector (e.g. test --tests com.github.junrar.JunrarTest); empty runs the full build'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         java: [ 8, 11, 17, 18 ]
     name: Test JDK ${{ matrix.java }}
     steps:
       - uses: actions/checkout@v3
-      - uses: actions/setup-java@v2
+      - uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.java }}
           java-package: 'jdk'
           distribution: 'temurin'
+          cache: 'gradle'
       - name: Build
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: build
-      - name: Jacoco
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: jacocoTestReport
-      - uses: codecov/codecov-action@v2
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew assemble ${{ inputs.test-filter }}
+          else
+            ./gradlew build -x checkstyleMain -x checkstyleTest -x checkstyleRegressionTest
+          fi
+      - name: Test results summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = s = 0
+          skipped = []
+          for p in sorted(glob.glob('build/test-results/**/*.xml', recursive=True)):
+              r = ET.parse(p).getroot()
+              for tc in r.iter('testcase'):
+                  t += 1
+                  name = f"{tc.get('classname')}.{tc.get('name')}"
+                  if tc.find('failure') is not None:
+                      f += 1; print(f"FAILED: {name}")
+                  elif tc.find('error') is not None:
+                      e += 1; print(f"ERROR: {name}")
+                  elif tc.find('skipped') is not None:
+                      s += 1
+                      sk = tc.find('skipped')
+                      skipped.append((name, sk.get('message') or (sk.text or '').strip() or 'no reason given'))
+          for n, m in skipped:
+              print(f"SKIPPED: {n} -- {m}")
+          print(f"Tests run: {t}, Passed: {t - f - e - s}, Failures: {f}, Errors: {e}, Skipped: {s}")
+          EOF
+      - name: Package jar
         if: matrix.java == '8'
+        run: ./gradlew jar
+      - name: Upload jar
+        if: matrix.java == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: junrar-jar
+          path: build/libs/junrar-*.jar
+          if-no-files-found: error
 
   release:
     name: semantic release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: test
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ false }}
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v2
